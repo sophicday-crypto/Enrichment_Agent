@@ -1,0 +1,11 @@
+streamlit>=1.40,<2
+pandas>=2.2,<4
+openpyxl>=3.1
+xlrd>=2.0
+python-calamine>=0.2
+rapidfuzz>=3.9
+phonenumbers>=8.13
+pycountry>=24.6
+PyYAML>=6.0
+pytest>=8.0
+geonamescache>=3.0.2
