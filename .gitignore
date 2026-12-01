@@ -13,3 +13,9 @@ __pycache__/
 *.pkl
 *.pickle
 =
+
+# Local backups and temporary files
+*.backup
+*.backup_*
+*.patch
+my_current_files.zip
