@@ -133,7 +133,7 @@ try:
         st.subheader("1. Our Master DB")
 
         db_upload = st.file_uploader(
-            "Upload the three-sheet master database (.xlsx)",
+            "Upload your master database (.xlsx)",
             type=["xlsx"],
             accept_multiple_files=False,
             key="master_db_upload",
@@ -147,8 +147,8 @@ try:
 
             st.caption(
                 "The master DB will be read progressively in batches "
-                "of 5,000 records. Sheet1, Sheet3 and Sheet4 layouts "
-                "are handled by the database reader."
+                "of 5,000 records. Available sheets are detected automatically. "
+                "Single-sheet and multi-sheet workbooks are supported."
             )
 
     with right:

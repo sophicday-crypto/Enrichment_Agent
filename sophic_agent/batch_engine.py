@@ -5,7 +5,8 @@ import pickle
 import pandas as pd
 
 from .schema import CANONICAL_COLUMNS
-from .master_db import iter_master_database_batches
+from .flexible_master import iter_flexible_master_batches
+iter_master_database_batches = iter_flexible_master_batches
 from .enrich import (
     standardize, enrich, email_type, detect_pattern, apply_pattern,
     _email_domain, normalize_domain,

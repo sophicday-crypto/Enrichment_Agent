@@ -55,16 +55,35 @@ def auto_map(columns):
     return out
 
 
+_PLACEHOLDERS = {"nan", "none", "n/a", "null", "nil", "n.a.", "-", "--"}
+_INVISIBLE = dict.fromkeys(map(ord, "\u200b\u200c\u200d\ufeff"), None)
+
+
+def _fix_text(value):
+    """Remove invisible characters and repair common mojibake."""
+    if "\u00e2\u20ac" in value or "\u00c3" in value:
+        try:
+            value = value.encode("cp1252").decode("utf-8")
+        except (UnicodeEncodeError, UnicodeDecodeError):
+            pass
+
+    return value.translate(_INVISIBLE)
+
+
 def _clean_cell(value):
-    """Convert missing spreadsheet values into empty strings."""
+    """Convert missing spreadsheet values and placeholders into empty strings."""
     try:
         if pd.isna(value):
             return ""
     except (TypeError, ValueError):
         pass
 
-    value = str(value).strip()
-    return "" if value.casefold() in {"nan", "none", "n/a", "null"} else value
+    value = _fix_text(str(value)).strip()
+
+    if value.casefold() in _PLACEHOLDERS:
+        return ""
+
+    return value
 
 
 def standardize(df, mapping):
