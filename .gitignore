@@ -19,3 +19,9 @@ __pycache__/
 *.backup_*
 *.patch
 my_current_files.zip
+
+# Local backups and temporary files
+*.backup
+*.backup_*
+*.patch
+my_current_files.zip
