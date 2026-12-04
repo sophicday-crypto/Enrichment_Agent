@@ -9,7 +9,7 @@ from .flexible_master import iter_flexible_master_batches
 iter_master_database_batches = iter_flexible_master_batches
 from .enrich import (
     standardize, enrich, email_type, detect_pattern, apply_pattern,
-    _email_domain, normalize_domain,
+    _email_domain, normalize_domain, revenue_size_from_employee_size,
 )
 
 
@@ -231,7 +231,14 @@ def _global_email_processing(final, apollo=None, matching_audit=None):
         agreeing = counts[best_pair]
         distinct_people = len(person_pairs)
         confidence = agreeing / distinct_people
-        use_pattern = agreeing >= 2 and confidence >= 0.8
+        use_pattern = (
+            (agreeing >= 2 and confidence >= 0.8)
+            or (
+                key in apollo_evidence_keys
+                and distinct_people == 1
+                and agreeing == 1
+            )
+        )
 
         pattern, email_domain = best_pair
 
@@ -246,6 +253,13 @@ def _global_email_processing(final, apollo=None, matching_audit=None):
             "Agreeing": agreeing,
             "Confidence": round(confidence, 2),
             "Evidence Sources": "Matched Apollo" if key in apollo_evidence_keys else "DB fallback",
+            "Evidence Strength": (
+                "Low - single Apollo contact"
+                if key in apollo_evidence_keys and distinct_people == 1
+                else "Strong - multiple contacts"
+                if distinct_people >= 2
+                else "Insufficient evidence"
+            ),
             "Used For Inference": use_pattern,
         })
 
@@ -260,9 +274,11 @@ def _global_email_processing(final, apollo=None, matching_audit=None):
     }
 
     candidates = []
+    inferred_patterns = []
 
     for position, (_, row) in enumerate(final.iterrows()):
         candidate = ""
+        inferred_pattern = ""
         existing_email = clean(row.get("Email", ""))
 
         if (
@@ -287,9 +303,16 @@ def _global_email_processing(final, apollo=None, matching_audit=None):
 
                     if proposed_key not in used_emails:
                         candidate = proposed
+                        inferred_pattern = pattern
                         used_emails.add(proposed_key)
 
         candidates.append(candidate)
+        inferred_patterns.append(inferred_pattern)
+
+    final["Email Pattern"] = [
+        existing if clean(existing) else inferred
+        for existing, inferred in zip(final["Email Pattern"], inferred_patterns)
+    ]
 
     final["Inferred Email (unverified)"] = candidates
     final["Email Source"] = [
@@ -464,6 +487,17 @@ def process_master_in_batches(
 
     # Apply global email-pattern learning after every DB batch is available.
     final, pattern_audit = _global_email_processing(final, apollo_standard, matching)
+
+    # Populate Revenue Size for every record with a recognized Employee Size.
+    # This applies to matched and unmatched companies across all batches.
+    # Preserve existing Revenue Size where Employee Size is unavailable.
+    mapped_revenue = final["Employee Size"].map(
+        revenue_size_from_employee_size
+    )
+    has_employee_mapping = mapped_revenue.map(bool)
+    final.loc[has_employee_mapping, "Revenue Size"] = mapped_revenue[
+        has_employee_mapping
+    ]
 
     unmatched = _global_unmatched_apollo(apollo_standard, matching)
 

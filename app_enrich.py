@@ -36,7 +36,7 @@ def file_bytes(upload):
 
 
 def make_job_key(db_upload, apollo_uploads, mapping):
-    """Create a separate resumable job for each exact input combination."""
+    """Create a resumable job key from inputs, mapping, and processing code."""
     digest = hashlib.sha256()
 
     digest.update(file_bytes(db_upload))
@@ -48,6 +48,22 @@ def make_job_key(db_upload, apollo_uploads, mapping):
     digest.update(
         json.dumps(mapping, sort_keys=True).encode("utf-8")
     )
+
+    # Invalidate cached batches whenever relevant processing code changes.
+    code_files = [
+        "enrich.py",
+        "batch_engine.py",
+        "location_intelligence.py",
+        "company_match.py",
+        "schema.py",
+    ]
+
+    agent_dir = Path(__file__).parent / "sophic_agent"
+
+    for filename in code_files:
+        source_file = agent_dir / filename
+        digest.update(filename.encode("utf-8"))
+        digest.update(source_file.read_bytes())
 
     return digest.hexdigest()
 

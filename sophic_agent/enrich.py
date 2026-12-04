@@ -86,6 +86,41 @@ def _clean_cell(value):
     return value
 
 
+def normalize_revenue_size(value):
+    """Normalize a single Apollo revenue band to the requested output format."""
+    value = _clean_cell(value)
+    if not value:
+        return ""
+
+    # Multiple Apollo revenue bands are ambiguous; do not choose one.
+    if re.search(r",\s*(?=usd\s)", value, flags=re.IGNORECASE):
+        return ""
+
+    key = re.sub(r"[^a-z0-9]", "", value.casefold())
+
+    bands = {
+        "usdunder500000": "USD Under 500,000",
+        "usd500000to1mil": "USD 500,000 to 1 mil",
+        "usd1milto5mil": "USD 1 mil to 5 mil",
+        "usd5milto10mil": "USD 5 mil to 10 mil",
+        "usd10milto25mil": "USD 10 mil to 25 mil",
+        "usd10mil25mil": "USD 10 mil to 25 mil",
+        "usd25milto50mil": "USD 25 mil to 50 mil",
+        "usd50milto100mil": "USD 50 mil to 100 mil",
+        "usd100milto250mil": "USD 100 mil to 250 mil",
+        "usd250milto500mil": "USD 250 mil to 500 mil",
+        "usd500milto1bil": "USD 500 mil to 1 bil",
+        "usd1bilto5bil": "USD 1 bil to 5 bil",
+        "usdover5bil": "USD Over 5 bil",
+    }
+
+    if key in {"na", "n/a", "none", "null"}:
+        return ""
+
+    # Preserve an unfamiliar source value rather than invent a band.
+    return bands.get(key, value)
+
+
 def standardize(df, mapping):
     """Return canonical frame and preserve combined-location audit details."""
     df = df.reset_index(drop=True)
@@ -98,6 +133,9 @@ def standardize(df, mapping):
             if src in df.columns
             else ""
         )
+
+    # Normalize known revenue bands without deriving revenue from employee size.
+    out["Revenue Size"] = out["Revenue Size"].map(normalize_revenue_size)
 
     # Coalesce phone values from all phone-like source columns.
     by_norm = {norm(c): c for c in df.columns}
@@ -334,6 +372,8 @@ def _cmp(field, value):
         return normalize_domain(value) or value.casefold()
     if field == "Company Name":
         return normalize_company_name(value)
+    if field == "Revenue Size":
+        return normalize_revenue_size(value).casefold()
     return value.casefold()
 
 
@@ -345,33 +385,147 @@ LEVEL_MAP = {"c suite": "C-Level", "founder": "C-Level", "owner": "C-Level", "pa
 def _email_domain(email):
     return email.lower().rsplit("@", 1)[1] if "@" in email else ""
 
+def _learn_company_email_pattern(apollo_rows):
+    """
+    Learn an email pattern from Apollo person records belonging
+    to one matched company.
+
+    Requires at least 2 distinct people and 80% agreement.
+    Returns the selected pattern and its actual email domain.
+    """
+    from collections import defaultdict, Counter
+
+    samples = defaultdict(lambda: defaultdict(set))
+
+    for _, row in apollo_rows.iterrows():
+        email = _clean_cell(row.get("Email", "")).lower()
+        first = _clean_cell(row.get("First Name", ""))
+        last = _clean_cell(row.get("Last Name", ""))
+
+        if not email or "@" not in email or not first or not last:
+            continue
+
+        local, domain = email.rsplit("@", 1)
+
+        if not domain or domain in FREE or local in ROLE:
+            continue
+
+        pattern = detect_pattern(email, first, last)
+
+        if not pattern:
+            continue
+
+        person_key = (
+            norm(first),
+            norm(last),
+        )
+
+        samples[domain][person_key].add(pattern)
+
+    valid_patterns = []
+    audit_rows = []
+
+    for email_domain, people in samples.items():
+
+        # Ignore duplicate or contradictory examples for the same person.
+        clean_samples = {
+            person: next(iter(patterns))
+            for person, patterns in people.items()
+            if len(patterns) == 1
+        }
+
+        if not clean_samples:
+            continue
+
+        counts = Counter(clean_samples.values())
+        pattern, agreeing = counts.most_common(1)[0]
+
+        sample_count = len(clean_samples)
+        confidence = agreeing / sample_count
+
+        eligible = (
+            sample_count >= 2
+            and confidence >= 0.80
+        )
+
+        audit_rows.append({
+            "Email Domain": email_domain,
+            "Pattern": pattern,
+            "Samples": sample_count,
+            "Agreeing": agreeing,
+            "Confidence": round(confidence, 2),
+            "Eligible": eligible,
+            "Used For Inference": False,
+        })
+
+        if eligible:
+            valid_patterns.append({
+                "Email Domain": email_domain,
+                "Pattern": pattern,
+                "Samples": sample_count,
+                "Confidence": round(confidence, 2),
+            })
+
+    # Do not arbitrarily choose between multiple valid email domains.
+    selected = valid_patterns[0] if len(valid_patterns) == 1 else None
+
+    if selected:
+        for item in audit_rows:
+            if item["Email Domain"] == selected["Email Domain"]:
+                item["Used For Inference"] = True
+
+    return selected, audit_rows
+
 
 def _build_location_audit(db, apollo):
-    """Build a source-specific audit without mixing locations across contacts."""
+    """Audit combined and separately supplied location fields by source."""
     audit_columns = [
         "Source", "Source Row", "Company Name", "Website",
         "Original Combined Location",
+        "Input Physical Address", "Input City", "Input State",
+        "Input Zip Code", "Input Country",
         "Parsed City", "Parsed State", "Parsed Zip Code", "Parsed Country",
         "Final City", "Final State", "Final Zip Code", "Final Country",
         "Location Status", "Location Notes",
     ]
 
     records = []
+    location_fields = [
+        "Physical Address", "City", "State", "Zip Code", "Country"
+    ]
 
     for source_name, frame in (("DB", db), ("Apollo", apollo)):
-        if "_location_input_present" not in frame.columns:
-            continue
-
-        if not frame["_location_input_present"].any():
-            continue
-
         for _, row in frame.iterrows():
+            separate_location_present = any(
+                _clean_cell(row.get(field, "")) for field in location_fields
+            )
+            combined_location_present = bool(
+                _clean_cell(row.get("_location_original", ""))
+            )
+            flagged_present = bool(row.get("_location_input_present", False))
+
+            if not (
+                separate_location_present
+                or combined_location_present
+                or flagged_present
+            ):
+                continue
+
+            status = row.get("_location_status", "")
+            if separate_location_present:
+                status = "Provided separately"
+
             records.append({
                 "Source": source_name,
                 "Source Row": row.get("_row", ""),
                 "Company Name": row.get("Company Name", ""),
                 "Website": row.get("Website", ""),
                 "Original Combined Location": row.get("_location_original", ""),
+                "Input Physical Address": row.get("Physical Address", ""),
+                "Input City": row.get("City", ""),
+                "Input State": row.get("State", ""),
+                "Input Zip Code": row.get("Zip Code", ""),
+                "Input Country": row.get("Country", ""),
                 "Parsed City": row.get("_location_parsed_city", ""),
                 "Parsed State": row.get("_location_parsed_state", ""),
                 "Parsed Zip Code": row.get("_location_parsed_zip", ""),
@@ -380,7 +534,7 @@ def _build_location_audit(db, apollo):
                 "Final State": row.get("State", ""),
                 "Final Zip Code": row.get("Zip Code", ""),
                 "Final Country": row.get("Country", ""),
-                "Location Status": row.get("_location_status", ""),
+                "Location Status": status,
                 "Location Notes": row.get("_location_notes", ""),
             })
 
@@ -417,6 +571,8 @@ def enrich(db, apollo):
     conflicts = []
     enrichment_audit = []
     matched_apollo = set()
+    company_patterns = {}
+    pattern_audit_by_company = {}
 
     for i, d in db.iterrows():
         domain = normalize_domain(d.get("Website", ""))
@@ -430,19 +586,18 @@ def enrich(db, apollo):
             candidates = ap_by_dom[domain]
             method = "Exact website domain"
 
-        # Fallback: exact normalized company name, compatible geography,
-        # and no conflicting website domains.
+        # Fallback: exact normalized company name, provided website
+        # domains do not conflict. Geography is not identity evidence.
         elif name and name in ap_by_name:
             for j in ap_by_name[name]:
                 a = ap.loc[j]
                 ap_domain = a["_dom"]
                 if domain and ap_domain and domain != ap_domain:
                     continue
-                if _geo_ok(d, a):
-                    candidates.append(j)
+                candidates.append(j)
 
             if candidates:
-                method = "Exact company name + compatible geography"
+                method = "Exact company name (no conflicting website domain)"
 
         matched_apollo.update(candidates)
 
@@ -468,6 +623,29 @@ def enrich(db, apollo):
 
         if not candidates:
             continue
+
+        # Learn the email topology from Apollo records for this company.
+        selected_pattern, company_pattern_audit = (
+            _learn_company_email_pattern(ap.loc[candidates])
+            )
+
+        company_patterns[i] = selected_pattern
+
+        company_key = (
+            normalize_domain(d.get("Website", "")),
+            normalize_company_name(d.get("Company Name", "")),
+            )
+
+        for audit_item in company_pattern_audit:
+            audit_key = company_key + (audit_item["Email Domain"],)
+            pattern_audit_by_company[audit_key] = {
+                "Company Name": d.get("Company Name", ""),
+                "Website": d.get("Website", ""),
+                **audit_item,
+            }
+
+
+
 
         # Person-level enrichment: exact First Name + Last Name
         # within the already-matched company.
@@ -611,65 +789,69 @@ def enrich(db, apollo):
         employee_range = employee_size_range_from_text(row.get("Employee Size", ""))
         if employee_range:
             final.at[i, "Employee Size"] = employee_range
-            final.at[i, "Revenue Size"] = revenue_size_from_employee_size(employee_range)
+
+        revenue_value = normalize_revenue_size(row.get("Revenue Size", ""))
+        if revenue_value:
+            final.at[i, "Revenue Size"] = revenue_value
+        elif _clean_cell(row.get("Revenue Size", "")):
+            # Ambiguous multiple-band Apollo values must not be guessed.
+            final.at[i, "Revenue Size"] = ""
 
         if not row.get("Employee Category", ""):
             final.at[i, "Employee Category"] = employee_category(row.get("Employee Size", ""))
         if not row.get("Revenue Category", ""):
             final.at[i, "Revenue Category"] = revenue_category(row.get("Revenue Size", ""))
 
-    # Email pattern learning uses only the final DB contact records.
-    final["_wd"] = final["Website"].map(normalize_domain)
+    # Apply the approved Apollo email pattern for each matched company.
+    # The batch engine also performs global inference after combining batches.
+    domains = final["Website"].map(normalize_domain)
+
     final["Email Type"] = [
-        email_type(e, w) for e, w in zip(final["Email"], final["_wd"])
-    ]
-    final["Email Pattern"] = [
-        detect_pattern(e, f, l)
-        for e, f, l in zip(final["Email"], final["First Name"], final["Last Name"])
+        email_type(email, domain)
+        for email, domain in zip(final["Email"], domains)
     ]
 
-    good = final[
-        (final["Email Pattern"] != "")
-        & final["Email Type"].astype(str).str.startswith("Corporate")
+    detected_patterns = [
+        detect_pattern(email, first, last)
+        for email, first, last in zip(
+            final["Email"], final["First Name"], final["Last Name"]
+        )
     ]
-
-    learned = {}
-    pattern_audit = []
-
-    if not good.empty:
-        good = good.assign(_email_domain=good["Email"].map(_email_domain))
-        for domain, group in good.groupby("_email_domain"):
-            counts = Counter(group["Email Pattern"])
-            pattern, agreeing = counts.most_common(1)[0]
-            confidence = agreeing / len(group)
-            use_pattern = agreeing >= 2 and confidence >= 0.8
-
-            pattern_audit.append({
-                "Email Domain": domain,
-                "Pattern": pattern,
-                "Samples": len(group),
-                "Agreeing": agreeing,
-                "Confidence": round(confidence, 2),
-                "Used For Inference": use_pattern,
-            })
-
-            if use_pattern:
-                learned[domain] = pattern
 
     inferred = []
-    for _, row in final.iterrows():
+    output_patterns = []
+
+    for i, row in final.iterrows():
+        selected = company_patterns.get(i)
+        actual_pattern = detected_patterns[len(inferred)]
+
+        output_pattern = actual_pattern or (
+            selected.get("Pattern", "") if selected else ""
+        )
+
         candidate = ""
-        if not row["Email"] and row["First Name"] and row["Last Name"]:
-            domain = row["_wd"]
-            if domain in learned:
-                local = apply_pattern(
-                    learned[domain], row["First Name"], row["Last Name"]
-                )
-                if local:
-                    candidate = f"{local}@{domain}"
+        if (
+            not _clean_cell(row.get("Email", ""))
+            and _clean_cell(row.get("First Name", ""))
+            and _clean_cell(row.get("Last Name", ""))
+            and selected
+        ):
+            local = apply_pattern(
+                selected["Pattern"],
+                row.get("First Name", ""),
+                row.get("Last Name", ""),
+            )
+            email_domain = selected.get("Email Domain", "")
+
+            if local and email_domain:
+                candidate = f"{local}@{email_domain}"
+
+        output_patterns.append(output_pattern)
         inferred.append(candidate)
 
+    final["Email Pattern"] = output_patterns
     final["Inferred Email (unverified)"] = inferred
+    pattern_audit = list(pattern_audit_by_company.values())
     final["Email Source"] = [
         "Existing" if email else (
             "Inferred - unverified" if candidate else "None"
